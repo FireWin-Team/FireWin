@@ -175,6 +175,17 @@
                     <TextBlock x:Name="UpgradeHintText" FontSize="11" Margin="0,8,0,0"
                                Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap"
                                Text="「全新制作」会重新分区并清空 U 盘；已有 FireWin 启动盘时可用「升级启动盘」，只更新 PE，保留数据分区与镜像。"/>
+
+                    <TextBlock Text="U 盘显示名称（数据分区卷标）" FontSize="13"
+                               Foreground="{StaticResource MutedBrush}" Margin="0,14,0,8"/>
+                    <TextBox x:Name="DataLabelBox" Text="FireData" MaxLength="11" FontSize="12"
+                             Background="{StaticResource LogBrush}" Foreground="{StaticResource TextBrush}"
+                             BorderBrush="{StaticResource BorderBrush}" BorderThickness="1"
+                             Padding="10,7" VerticalContentAlignment="Center"
+                             TextWrapping="NoWrap"/>
+                    <TextBlock FontSize="11" Foreground="{StaticResource MutedBrush}"
+                               TextWrapping="Wrap" Margin="0,6,0,0"
+                               Text="制作后资源管理器里显示的 U 盘名称，默认 FireData，最多 11 个字符。只影响「全新制作」；升级启动盘不改动数据分区。"/>
                 </StackPanel>
 
                 <!-- 模式二：ISO -->
@@ -227,6 +238,74 @@
                                    Text="支持 ISO / WIM / ESD。镜像会复制到数据分区 \FWIMG 目录；启动 PE 后点「安装系统」即可选择安装，不需要联网和光驱。"/>
                     </StackPanel>
                 </Border>
+
+                <!-- 高级选项：只影响本次制作，不做持久化 -->
+                <Expander x:Name="AdvancedExpander" Margin="0,14,0,0" IsExpanded="False">
+                    <Expander.Header>
+                        <TextBlock Text="高级选项（只影响本次制作）" FontSize="13"
+                                   Foreground="{StaticResource MutedBrush}"/>
+                    </Expander.Header>
+                    <Border Background="{StaticResource CardBrush}" CornerRadius="10"
+                            BorderBrush="{StaticResource BorderBrush}" BorderThickness="1"
+                            Padding="16,12" Margin="0,8,0,0">
+                        <StackPanel>
+                            <TextBlock Text="启动分区大小（仅「全新制作」生效）" FontSize="13"
+                                       Foreground="{StaticResource MutedBrush}"/>
+                            <WrapPanel x:Name="BootSizePanel" Margin="0,8,0,0">
+                                <RadioButton x:Name="BootSizeAutoRadio" GroupName="PeBootSize"
+                                             Content="自动（推荐）" IsChecked="True" Margin="0,0,8,8"
+                                             Style="{StaticResource ModeRadio}"/>
+                                <RadioButton GroupName="PeBootSize" Content="2 GB" Tag="2048" Margin="0,0,8,8"
+                                             Style="{StaticResource ModeRadio}"/>
+                                <RadioButton GroupName="PeBootSize" Content="3 GB" Tag="3072" Margin="0,0,8,8"
+                                             Style="{StaticResource ModeRadio}"/>
+                                <RadioButton GroupName="PeBootSize" Content="4 GB" Tag="4096" Margin="0,0,8,8"
+                                             Style="{StaticResource ModeRadio}"/>
+                                <RadioButton GroupName="PeBootSize" Content="6 GB" Tag="6144" Margin="0,0,8,8"
+                                             Style="{StaticResource ModeRadio}"/>
+                                <RadioButton GroupName="PeBootSize" Content="8 GB" Tag="8192" Margin="0,0,8,8"
+                                             Style="{StaticResource ModeRadio}"/>
+                            </WrapPanel>
+                            <TextBlock FontSize="11" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap"
+                                       Text="默认按 PE 实际体积自动计算（不低于 1.5 GB），自定义值小于所需空间时会自动上调；剩余空间不足时请改小。升级启动盘不会重新分区。"/>
+
+                            <TextBlock Text="内置工具（取消勾选则不写入 PE）" FontSize="13"
+                                       Foreground="{StaticResource MutedBrush}" Margin="0,14,0,0"/>
+                            <WrapPanel x:Name="AppsPanel" Margin="0,8,0,0"/>
+                            <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                                <Button x:Name="SelectAllAppsButton" Content="全选" Width="76" Padding="0,5"
+                                        Style="{StaticResource SecondaryButton}" Click="SelectAllApps_Click"/>
+                                <Button x:Name="ClearAllAppsButton" Content="全不选" Width="76" Padding="0,5"
+                                        Margin="8,0,0,0" Style="{StaticResource SecondaryButton}"
+                                        Click="ClearAllApps_Click"/>
+                            </StackPanel>
+
+                            <TextBlock Text="PE 壁纸" FontSize="13"
+                                       Foreground="{StaticResource MutedBrush}" Margin="0,14,0,8"/>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="WallpaperBox" IsReadOnly="True" FontSize="12"
+                                         Background="{StaticResource LogBrush}" Foreground="{StaticResource TextBrush}"
+                                         BorderBrush="{StaticResource BorderBrush}" BorderThickness="1"
+                                         Padding="10,7" VerticalContentAlignment="Center"
+                                         TextWrapping="NoWrap"/>
+                                <Button x:Name="BrowseWallpaperButton" Grid.Column="1" Content="浏览…"
+                                        Margin="10,0,0,0" Style="{StaticResource SecondaryButton}"
+                                        Click="BrowseWallpaper_Click"/>
+                                <Button x:Name="ResetWallpaperButton" Grid.Column="2" Content="默认"
+                                        Margin="8,0,0,0" Style="{StaticResource SecondaryButton}"
+                                        Click="ResetWallpaper_Click"/>
+                            </Grid>
+                            <TextBlock FontSize="11" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap"
+                                       Margin="0,6,0,0"
+                                       Text="支持 BMP 图片，建议 1920×1080 以内（过大只会增加 PE 体积）；留空使用内置壁纸。PE 窗口标题与按钮文字是程序内置内容，暂不支持修改。"/>
+                        </StackPanel>
+                    </Border>
+                </Expander>
             </StackPanel>
         </ScrollViewer>
 

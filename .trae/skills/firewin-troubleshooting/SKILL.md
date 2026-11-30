@@ -90,7 +90,7 @@ diskpart
 Get-Volume | Select-Object DriveLetter,FileSystemLabel,FileSystem,Size
 ```
 
-判断：存在卷标 `FireWinPE` 但 `DriveLetter` 为空 → 隐藏启动分区需临时盘符；数据分区卷标 `FireData` 缺失 → 不是本工具制作的双分区布局。
+判断：存在卷标 `FireWinPE` 但 `DriveLetter` 为空 → 隐藏启动分区需临时盘符；数据分区卷标 `FireData` 缺失 → 可能被用户改成自定义卷标（按根目录有无 `\FWIMG` 复核），否则不是本工具制作的双分区布局。
 
 6. 镜像取证。
 

@@ -82,7 +82,8 @@ public static class IsoImageService
         string? optionalImagePath,
         IProgress<string> progress,
         IProgress<int>? percentProgress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        PeBuildOptions? peOptions = null)
     {
         percentProgress?.Report(1);
         if (!BundledPayload.TryGetPePayload(out string missing))
@@ -113,12 +114,20 @@ public static class IsoImageService
         cancellationToken.ThrowIfCancellationRequested();
 
         string? mountedIso = null;
+        string? customWim = null;
         string workDirectory = Path.Combine(Path.GetTempPath(), "firewin-iso-" + Guid.NewGuid().ToString("N"));
         string stage = Path.Combine(workDirectory, "stage");
         Directory.CreateDirectory(stage);
 
         try
         {
+            // ---- 高级选项：按需生成定制 boot.wim（移除内置工具 / 替换壁纸） ----
+            customWim = PeCustomization.BuildWim(peOptions, progress, cancellationToken);
+            if (customWim is not null)
+            {
+                bootWim = customWim;
+            }
+
             // ---- 可选系统镜像（ISO 时挂载并定位 install.wim / install.esd） ----
             string? imagePath = null;
             if (!string.IsNullOrWhiteSpace(optionalImagePath))
@@ -233,6 +242,8 @@ public static class IsoImageService
         }
         finally
         {
+            PeCustomization.Cleanup(customWim);
+
             if (mountedIso is not null)
             {
                 DeployService.TryDismountIso(mountedIso);

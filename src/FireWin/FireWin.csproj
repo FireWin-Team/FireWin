@@ -38,9 +38,9 @@
 
     <!-- 许可证与版本信息 -->
     <PackageLicenseExpression>GPL-3.0-only</PackageLicenseExpression>
-    <Version>1.0.0</Version>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
+    <Version>1.1.0</Version>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
+    <FileVersion>1.1.0.0</FileVersion>
     <Product>FireWin</Product>
     <Description>Windows 双环境部署工具（桌面端向导 + 原生 PE 部署器）</Description>
     <Copyright>Copyright (C) 2026 FireWin contributors</Copyright>

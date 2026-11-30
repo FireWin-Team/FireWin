@@ -202,12 +202,12 @@ shutdown /r /t 0
 
 启动选择页点「制作 PE」进入独立窗口，顶部切换两种输出方式：
 
-**① 写入 U 盘**：选 U 盘 →（可选）附加 ISO / WIM / ESD 镜像 → 「开始制作」。工具自动完成：
+**① 写入 U 盘**：选 U 盘 → 填「U 盘显示名称」（数据分区卷标，默认 `FireData`，最多 11 个字符）→（可选）附加 ISO / WIM / ESD 镜像 → 「开始制作」。工具自动完成：
 
 ```text
 diskpart 清盘重新分区（MBR）
   ├─ FAT32 启动分区（卷标 FireWinPE，活动分区，容量按 boot.wim/boot.sdi 实际体积估算并 512MB 对齐，最小 1.5GB）
-  └─ exFAT 数据分区（剩余全部空间，卷标 FireData，可存 >4GB 大文件）
+  └─ exFAT 数据分区（剩余全部空间，卷标可自定义，默认 FireData，可存 >4GB 大文件）
 写入 PE 引导文件
   ├─ \sources\boot.wim（内置 PE）
   ├─ \boot\boot.sdi

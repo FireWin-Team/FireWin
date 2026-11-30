@@ -40,17 +40,18 @@ description: Build FireWin PE USB boot disks via diskpart dual partitions, dual 
 2. 估算启动分区：`EstimateBootPartitionMb` = 内置 boot.wim + boot.sdi 字节 + 512 MB 余量，向上取整到 MB，再向上对齐 512 MB，最后 `Math.Max(1536, …)`。
 3. 判定分区方案：`dualPartition = DiskTotalBytes > (bootPartitionMb + 4096) * 1024 * 1024`。够大就双分区（启动分区 + 数据分区），否则单分区独占整盘且不隐藏。
 4. 选盘符：`PickFreeDriveLetter` 从 D 到 Z 找未被 `DriveInfo` 占用的盘符，数据分区再排除刚选的启动分区盘符。
-5. 执行 diskpart 脚本：脚本写入 `%TEMP%\firewin-usb-<guid>.txt`（UTF-8 无 BOM，行尾 CRLF），再 `diskpart.exe /s <文件>`，退出码非 0 抛 `DeployException`，最后删除临时脚本。脚本序列见「布局或参数表」。
-6. 等卷挂载：`WaitForVolumeAsync(label)` 轮询 40 次、每次 500 ms，按卷标找到盘符；找不到即抛异常（FireWinPE 或 FireData）。
-7. 写 PE 文件（`WritePeFilesAsync`，进度 18→88）：先 `\sources\boot.wim`（18%→60%，带进度），再 `\boot\boot.sdi`，然后从宿主 `C:\Windows\Boot\PCAT\bootmgr` 复制 bootmgr、从 `C:\Windows\Boot\EFI\bootmgfw.efi` 复制成 `\EFI\Boot\bootx64.efi` 与 `\EFI\Microsoft\Boot\bootmgfw.efi`，字体 `C:\Windows\Boot\Fonts\wgl4_boot.ttf` 复制到 `\boot\fonts\` 与 `\EFI\Microsoft\Boot\fonts\`；再创建 `FWIMG` 目录并写入说明文本；若指定了镜像，ISO 先挂载取 `InstallWimPath`，复制为 `FWIMG\install.<ext>`（66%→88%）。
-8. 生成两份 BCD（`CreateBcdStoreAsync`，89% / 92%）：`\boot\bcd` 用 `efi: false`，`\EFI\Microsoft\Boot\BCD` 用 `efi: true`。
-9. 写 BIOS 引导代码（`TryWriteBiosBootCodeAsync`）：`bootsect.exe /nt60 X: /force /mbr`；找不到 bootsect 只打印警告，UEFI 不受影响。
-10. 双分区时隐藏启动分区：`diskpart` 执行 `select volume X` + `remove letter=X`，仅移除挂载点，不改分区类型，进度 96%→100%。
+5. 规范化数据分区卷标：`NormalizeDataLabel(用户输入)` 去掉 `" * / : < > ? \ |` 与控制字符，截断到 11 个字符（FAT32 / exFAT 上限），空值回落 `DefaultDataPartitionLabel`（FireData）；等于 `FireWinPE` 时直接抛 `DeployException`，避免与启动分区同名。
+6. 执行 diskpart 脚本：脚本写入 `%TEMP%\firewin-usb-<guid>.txt`（UTF-8 无 BOM，行尾 CRLF），再 `diskpart.exe /s <文件>`，退出码非 0 抛 `DeployException`，最后删除临时脚本。脚本序列见「布局或参数表」。
+7. 等卷挂载：`WaitForVolumeAsync(label)` 轮询 40 次、每次 500 ms，按卷标找到盘符；找不到即抛异常（启动分区 FireWinPE，数据分区为自定义卷标）。
+8. 写 PE 文件（`WritePeFilesAsync`，进度 18→88）：先 `\sources\boot.wim`（18%→60%，带进度），再 `\boot\boot.sdi`，然后从宿主 `C:\Windows\Boot\PCAT\bootmgr` 复制 bootmgr、从 `C:\Windows\Boot\EFI\bootmgfw.efi` 复制成 `\EFI\Boot\bootx64.efi` 与 `\EFI\Microsoft\Boot\bootmgfw.efi`，字体 `C:\Windows\Boot\Fonts\wgl4_boot.ttf` 复制到 `\boot\fonts\` 与 `\EFI\Microsoft\Boot\fonts\`；再创建 `FWIMG` 目录并写入说明文本；若指定了镜像，ISO 先挂载取 `InstallWimPath`，复制为 `FWIMG\install.<ext>`（66%→88%）。
+9. 生成两份 BCD（`CreateBcdStoreAsync`，89% / 92%）：`\boot\bcd` 用 `efi: false`，`\EFI\Microsoft\Boot\BCD` 用 `efi: true`。
+10. 写 BIOS 引导代码（`TryWriteBiosBootCodeAsync`）：`bootsect.exe /nt60 X: /force /mbr`；找不到 bootsect 只打印警告，UEFI 不受影响。
+11. 双分区时隐藏启动分区：`diskpart` 执行 `select volume X` + `remove letter=X`，仅移除挂载点，不改分区类型，进度 96%→100%。
 
 原地升级（`UpgradeBootDiskAsync`）：
 
 1. 前置：`payload\pe\boot.wim` 与 `boot.sdi` 必须存在，否则直接拒绝。
-2. 定位分区：`FindOwnVolumeLetter("FireData"/"FireWinPE", diskNumber)` 按卷标 + 物理盘号找可见盘符。启动分区通常无盘符：`diskpart list volume` 找到含 `FireWinPE` 的行，正则取第一个数字当卷号，`select volume N` + `assign letter=<PickFreeDriveLetter>`，再 `WaitForVolumeAsync` 复核盘符确实落在目标物理盘上；不符则 `remove letter` 并抛异常。
+2. 定位分区：`FindDataVolumeLetter(diskNumber)` / `FindBootVolumeLetter(diskNumber)`。数据分区卷标可自定义，先按默认卷标 `FireData` 找，找不到再按根目录 `\FWIMG` 识别；启动分区先按卷标 `FireWinPE` 找，再按 `\sources\boot.wim` 识别。启动分区通常无盘符：`diskpart list volume` 找到含 `FireWinPE` 的行，正则取第一个数字当卷号，`select volume N` + `assign letter=<PickFreeDriveLetter>`，再 `WaitForVolumeAsync` 复核盘符确实落在目标物理盘上；不符则 `remove letter` 并抛异常。
 3. 校验：`DriveInfo.DriveFormat` 必须是 FAT32；`requiredBytes = 新 wim 长度 - 启动分区内旧 wim 长度 + 64 MB`，`AvailableFreeSpace` 不足即报"请改用全新制作"（FAT32 分区不能像重新分区那样扩容）。
 4. 覆盖 PE 文件 → 重建两份 BCD → 重写 bootsect；数据分区与 `FWIMG` 内容不动。
 5. `finally` 仅在本次临时分配过盘符时调用 `HideBootPartitionAsync` 恢复隐藏，失败只告警不影响启动。
@@ -83,8 +84,9 @@ bcdedit /store <bcd>.new /set {bootmgr} displayorder {GUID}
 
 | 名称 | 值 | 用途 |
 |---|---|---|
-| `BootPartitionLabel` | `FireWinPE` | 启动分区卷标，也是定位与判定归属的依据 |
-| `DataPartitionLabel` | `FireData` | 数据分区卷标 |
+| `BootPartitionLabel` | `FireWinPE` | 启动分区卷标，也是定位与判定归属的依据（不可自定义） |
+| `DefaultDataPartitionLabel` | `FireData` | 公开常量，数据分区默认卷标；界面可自定义，经 `NormalizeDataLabel` 规范化 |
+| `MaxVolumeLabelLength` | 11 | FAT32 / exFAT 卷标字符上限 |
 | `ImageFolderName` | `FWIMG` | 公开常量，PE 端优先扫描的镜像目录 |
 | `MinBootPartitionMb` | 1536 | 启动分区下限 |
 | `DataPartitionReserveMb` | 4096 | 判定双分区时为数据分区预留的 MB |
@@ -99,9 +101,11 @@ format fs=fat32 quick label=FireWinPE
 active
 assign letter=<bootLetter>
 create partition primary
-format fs=exfat quick label=FireData
+format fs=exfat quick label="<dataLabel>"
 assign letter=<dataLetter>
 ```
+
+`<dataLabel>` 来自界面「U 盘显示名称」输入框，默认 `FireData`，经 `NormalizeDataLabel` 清洗后带引号写入（允许空格）。`label=` 后不加引号时含空格的卷标会被 diskpart 截断。
 
 单分区形态去掉 `size=` 与最后三行（`create partition primary` 独占整盘，卷标同为 FireWinPE，不隐藏）。
 
@@ -133,14 +137,16 @@ assign letter=<dataLetter>
 8. 启动界面全是方块、进度条异常 → 宿主缺 `C:\Windows\Boot\Fonts\wgl4_boot.ttf`（代码静默跳过） → 用 Windows 10/11 制作，或在完整系统上补齐该文件后重做。
 9. 数据分区放不进 4 GB 以上的 install.wim → 单分区布局（磁盘太小）时 FWIMG 落在 FAT32 启动分区 → 换 ≥ 8 GB 的 U 盘走双分区（数据分区 exFAT），或改用 ISO。
 10. 制作后资源管理器里看不到启动分区 → 这是设计行为，`HideBootPartitionAsync` 只执行 `remove letter`，未改分区类型，UEFI 固件仍能识别 → 需要维护时用 `diskpart` 的 `list volume` + `assign letter` 临时挂载。
-11. `CanUpgradeInPlace` 返回 false 但仍想升级 → 它依赖卷标为 FireWinPE/FireData 的可见分区，或根目录存在 `sources\boot.wim`；手工改过卷标的盘会被判为不可升级 → 恢复卷标后重试，否则只能全新制作。
+11. `CanUpgradeInPlace` 返回 false 但仍想升级 → 它要求可见分区卷标为 FireWinPE / FireData，或内容符合（根目录有 `\FWIMG` 或 `sources\boot.wim`）；两者都不满足才判为不可升级 → 数据分区改名不影响升级，手工清空 FWIMG 且改了卷标才会误判，恢复其一即可。
 12. IOCTL 只取第一个 extent → `VolumeDiskExtents` 缓冲区按 `Marshal.SizeOf * 8` 传，但只读 `Extent`（跨盘区的卷会得到不完整映射） → U 盘不会跨盘，正常；若返回 false 则该项磁盘被跳过而不是猜盘符。
 
 ## 验证清单
 
 - [ ] `UsbBootService.ListUsbDisks()` 对一块双分区 U 盘只返回一条记录，`SummaryText` 中的物理磁盘号与磁盘管理中一致。
 - [ ] 制作完成后 `\sources\boot.wim`、`\boot\boot.sdi`、`\bootmgr`、`\EFI\Boot\bootx64.efi`、`\EFI\Microsoft\Boot\bootmgfw.efi`、两份 BCD 全部存在。
-- [ ] 启动分区在「此电脑」中不可见，数据分区可见且卷标为 FireData，根下有 `FWIMG` 与说明文本。
+- [ ] 启动分区在「此电脑」中不可见，数据分区可见且卷标为界面填写的名称（默认 FireData），根下有 `FWIMG` 与说明文本。
+- [ ] 自定义名称含空格 / 12 个以上字符 / 非法字符时，制作结果卷标被正确截断与清洗（`NormalizeDataLabel`）；填 `FireWinPE` 被拒绝。
+- [ ] 自定义卷标后再执行升级：`FindDataVolumeLetter` 能按 `\FWIMG` 找到数据分区，镜像不被写到启动分区。
 - [ ] UEFI 机器从 U 盘启动进入 PE；Legacy BIOS 机器同样能进入（需 bootsect）。
 - [ ] 对已制作 U 盘再次执行升级：不重新分区、数据分区文件不变、启动分区被重新隐藏。
 - [ ] 把启动分区填满或换成 NTFS 后升级，得到明确的"格式不对 / 空间不足，请改用全新制作"提示，而不是损坏的引导。
@@ -156,7 +162,7 @@ assign letter=<dataLetter>
 | 升级提示找不到 FireWinPE 分区 | 启动分区是否被手工改过卷标 | 恢复卷标或用 `list volume` 手工 assign 后重试 |
 | 进度停在 18%–60% 长时间不动 | boot.wim 体积与 U 盘写入速度 | 等带进度复制结束；换 USB 3.0 口 |
 | bootsect 失败（非 0 退出码） | 是否被安全软件拦截、盘符是否正确 | 关掉拦截后重试；UEFI 场景可忽略 |
-| 数据分区不可见 | 是否单分区布局 | 单分区不会创建 FireData，属预期 |
+| 数据分区不可见 | 是否单分区布局 | 单分区不建数据分区，镜像放启动分区根下的 `FWIMG`，属预期 |
 | 制作后盘符错乱 | 同卷标多盘、残留挂载点 | 只插一块目标盘；`diskpart` 清理多余盘符 |
 
 ## 相关 skill

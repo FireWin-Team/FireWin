@@ -27,6 +27,7 @@ public partial class UsbWindow : Window
 
     private MediaMode _mode = MediaMode.Usb;
     private string? _optionalImagePath;
+    private string? _wallpaperPath;
     private bool _busy;
 
     public UsbWindow()
@@ -36,6 +37,7 @@ public partial class UsbWindow : Window
         IsoPathBox.Text = Path.Combine(AppContext.BaseDirectory, "FireWinPE.iso");
         IsoPathBox.TextChanged += (_, _) => UpdateCreateButtonState();
         UsbModeRadio.IsChecked = true;   // 触发 SetMode(Usb)
+        LoadAppList();
 
         Loaded += async (_, _) =>
         {
@@ -199,6 +201,113 @@ public partial class UsbWindow : Window
 
     #endregion
 
+    #region 高级选项
+
+    /// <summary>把内置工具列表填充成勾选框（默认全选，取消勾选即不写入 PE）。</summary>
+    private void LoadAppList()
+    {
+        AppsPanel.Children.Clear();
+        var textBrush = (System.Windows.Media.Brush)FindResource("TextBrush");
+
+        foreach (string app in PeCustomization.ListApps())
+        {
+            AppsPanel.Children.Add(new CheckBox
+            {
+                Content = app,
+                Tag = app,
+                IsChecked = true,
+                Width = 148,
+                Margin = new Thickness(0, 4, 8, 0),
+                Foreground = textBrush,
+                ToolTip = app,
+            });
+        }
+    }
+
+    /// <summary>读取界面上的高级选项；未做任何修改时各字段为空，服务端会沿用内置 PE。</summary>
+    private PeBuildOptions BuildPeOptions()
+    {
+        int? bootSizeMb = null;
+        foreach (RadioButton radio in BootSizePanel.Children.OfType<RadioButton>())
+        {
+            if (radio.IsChecked == true && int.TryParse(radio.Tag?.ToString(), out int mb))
+            {
+                bootSizeMb = mb;
+                break;
+            }
+        }
+
+        var excluded = AppsPanel.Children.OfType<CheckBox>()
+            .Where(box => box.IsChecked != true)
+            .Select(box => (string)box.Tag)
+            .ToList();
+
+        return new PeBuildOptions
+        {
+            BootPartitionMb = bootSizeMb,
+            ExcludedApps = excluded,
+            WallpaperPath = _wallpaperPath,
+        };
+    }
+
+    /// <summary>确认对话框里的高级选项摘要；没有自定义项时返回空串。</summary>
+    private static string DescribeCustomizations(PeBuildOptions options, bool upgrade)
+    {
+        var parts = new System.Collections.Generic.List<string>();
+        if (!upgrade && options.BootPartitionMb is int mb)
+        {
+            parts.Add($"启动分区 {mb} MB");
+        }
+
+        if (options.ExcludedApps.Count > 0)
+        {
+            parts.Add($"不写入 {options.ExcludedApps.Count} 个内置工具");
+        }
+
+        if (!string.IsNullOrWhiteSpace(options.WallpaperPath))
+        {
+            parts.Add("自定义壁纸");
+        }
+
+        return parts.Count == 0 ? string.Empty : "• 高级选项：" + string.Join("，", parts) + "\n";
+    }
+
+    private void SelectAllApps_Click(object sender, RoutedEventArgs e) => SetAllApps(true);
+
+    private void ClearAllApps_Click(object sender, RoutedEventArgs e) => SetAllApps(false);
+
+    private void SetAllApps(bool selected)
+    {
+        foreach (CheckBox box in AppsPanel.Children.OfType<CheckBox>())
+        {
+            box.IsChecked = selected;
+        }
+    }
+
+    private void BrowseWallpaper_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "选择 PE 壁纸",
+            Filter = "BMP 图片|*.bmp|所有文件|*.*",
+        };
+        if (dialog.ShowDialog(this) != true)
+        {
+            return;
+        }
+
+        _wallpaperPath = dialog.FileName;
+        WallpaperBox.Text = dialog.FileName;
+    }
+
+    private void ResetWallpaper_Click(object sender, RoutedEventArgs e)
+    {
+        _wallpaperPath = null;
+        WallpaperBox.Text = string.Empty;
+    }
+
+    #endregion
+
     #region 开始制作
 
     private async void CreateButton_Click(object sender, RoutedEventArgs e)
@@ -252,18 +361,31 @@ public partial class UsbWindow : Window
             return;
         }
 
+        string effectiveLabel = UsbBootService.NormalizeDataLabel(DataLabelBox.Text);
+        if (string.Equals(effectiveLabel, "FireWinPE", StringComparison.OrdinalIgnoreCase))
+        {
+            MessageBox.Show(this, "U 盘显示名称不能是 FireWinPE（启动分区保留此卷标），请换一个名称。",
+                "名称不可用", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        PeBuildOptions peOptions = BuildPeOptions();
+        string customizationNote = DescribeCustomizations(peOptions, upgrade);
+
         MessageBoxResult confirm = MessageBox.Show(this,
             upgrade
                 ? $"即将升级 {disk.Drive}（物理磁盘 {disk.DiskNumber}，{DeployService.FormatBytes(disk.DiskTotalBytes)}）上的 FireWin PE：\n\n" +
                   "1. 只替换启动分区里的 PE 文件（boot.wim / 引导文件 / BCD）\n" +
                   "2. 不重新分区、不清空数据分区，\\FWIMG 里已有的镜像保留\n" +
                   (_optionalImagePath is null ? "" : "3. 把新选的系统镜像复制到 \\FWIMG（同名文件会被覆盖）\n") +
+                  customizationNote +
                   "\n升级过程中请勿拔出 U 盘。确认继续吗？"
                 : $"即将对 {disk.Drive}（物理磁盘 {disk.DiskNumber}，{DeployService.FormatBytes(disk.DiskTotalBytes)}）执行：\n\n" +
                   "1. 清除 U 盘全部数据并重新分区（隐藏启动分区 + 数据分区）\n" +
                   "2. 写入内置 WinPE（UEFI / BIOS 双引导）\n" +
-                  "3. 在数据分区创建 FWIMG 镜像目录\n" +
+                  $"3. 在数据分区（卷标 {effectiveLabel}）创建 FWIMG 镜像目录\n" +
                   (_optionalImagePath is null ? "" : "4. 复制系统镜像到 FWIMG\n") +
+                  customizationNote +
                   "\n确认继续吗？",
             upgrade ? "确认升级启动盘" : "确认制作启动盘",
             MessageBoxButton.OKCancel, MessageBoxImage.Warning);
@@ -282,9 +404,9 @@ public partial class UsbWindow : Window
         {
             await Task.Run(() => upgrade
                 ? UsbBootService.UpgradeBootDiskAsync(
-                    disk, _optionalImagePath, progress, percentProgress, CancellationToken.None)
+                    disk, _optionalImagePath, progress, percentProgress, CancellationToken.None, peOptions)
                 : UsbBootService.CreateBootDiskAsync(
-                    disk, _optionalImagePath, progress, percentProgress, CancellationToken.None));
+                    disk, _optionalImagePath, effectiveLabel, progress, percentProgress, CancellationToken.None, peOptions));
         }
         catch (Exception ex)
         {
@@ -307,7 +429,7 @@ public partial class UsbWindow : Window
                   "• 重新从 U 盘启动即可使用新版 PE。"
                 : "PE 启动盘制作完成。\n\n" +
                   "• 开机按启动菜单键（F12 / F8 / Esc）选择 U 盘启动，即可进入 FireWin PE；\n" +
-                  "• 启动分区已隐藏，资源管理器中只会看到数据分区；\n" +
+                  $"• 启动分区已隐藏，资源管理器中只会看到数据分区（名称 {effectiveLabel}）；\n" +
                   (_optionalImagePath is null
                       ? "• 把 install.wim / install.esd（或 ISO）放进数据分区 \\FWIMG 目录，PE 里点「安装系统」即可安装。"
                       : "• 系统镜像已写入数据分区 \\FWIMG，PE 里点「安装系统」即可安装。"),
@@ -354,14 +476,16 @@ public partial class UsbWindow : Window
             return;
         }
 
+        PeBuildOptions peOptions = BuildPeOptions();
         MessageBoxResult confirm = MessageBox.Show(this,
             $"将生成可启动的 PE ISO：\n{output}\n\n" +
             "• 不改动任何磁盘，只写入这一个文件；\n" +
             "• 支持 UEFI 与 Legacy BIOS 双引导；\n" +
             (_optionalImagePath is null
-                ? "• 未附带系统镜像。\n\n"
-                : $"• 附带系统镜像：\n  {_optionalImagePath}\n\n") +
-            "确认继续吗？",
+                ? "• 未附带系统镜像。\n"
+                : $"• 附带系统镜像：\n  {_optionalImagePath}\n") +
+            DescribeCustomizations(peOptions, upgrade: false) +
+            "\n确认继续吗？",
             "确认生成 ISO", MessageBoxButton.OKCancel, MessageBoxImage.Question);
         if (confirm != MessageBoxResult.OK)
         {
@@ -378,7 +502,7 @@ public partial class UsbWindow : Window
         try
         {
             result = await Task.Run(() =>
-                IsoImageService.CreatePeIsoAsync(output, _optionalImagePath, progress, percentProgress, CancellationToken.None));
+                IsoImageService.CreatePeIsoAsync(output, _optionalImagePath, progress, percentProgress, CancellationToken.None, peOptions));
         }
         catch (Exception ex)
         {
@@ -427,6 +551,8 @@ public partial class UsbWindow : Window
         BrowseButton.IsEnabled = !busy;
         BrowseIsoButton.IsEnabled = !busy;
         IsoPathBox.IsReadOnly = busy;
+        DataLabelBox.IsReadOnly = busy;
+        AdvancedExpander.IsEnabled = !busy;
         UpdateCreateButtonState();
     }
 

@@ -42,7 +42,12 @@ public sealed record UsbDiskInfo(
 public static class UsbBootService
 {
     private const string BootPartitionLabel = "FireWinPE";
-    private const string DataPartitionLabel = "FireData";
+
+    /// <summary>数据分区默认卷标；用户可在制作界面上自定义（资源管理器里显示的 U 盘名称）。</summary>
+    public const string DefaultDataPartitionLabel = "FireData";
+
+    /// <summary>FAT32 / exFAT 卷标上限（UTF-16 字符数）。</summary>
+    private const int MaxVolumeLabelLength = 11;
 
     /// <summary>数据分区中存放系统镜像的目录名（PE 端优先扫描此目录）。</summary>
     public const string ImageFolderName = "FWIMG";
@@ -160,25 +165,89 @@ public static class UsbBootService
     #region 制作启动盘
 
     /// <summary>制作启动盘主流程（U 盘将被完全清空并重新分区）；percentProgress 为总体进度 0–100。</summary>
+    /// <param name="dataLabel">数据分区卷标（资源管理器里显示的名称），为空时用默认值 FireData。</param>
+    /// <param name="peOptions">本次制作的 PE 自定义项（内置工具 / 壁纸 / 启动分区大小），为空时按内置 PE 制作。</param>
     public static async Task CreateBootDiskAsync(
         UsbDiskInfo disk,
         string? optionalImagePath,
+        string? dataLabel,
+        IProgress<string> progress,
+        IProgress<int>? percentProgress,
+        CancellationToken cancellationToken,
+        PeBuildOptions? peOptions = null)
+    {
+        // 先按需生成定制 boot.wim（无自定义项时为 null，直接用内置 PE）
+        percentProgress?.Report(2);
+        string? customWim = PeCustomization.BuildWim(peOptions, progress, cancellationToken);
+        try
+        {
+            await CreateBootDiskCoreAsync(
+                    disk, optionalImagePath, dataLabel, peOptions?.BootPartitionMb,
+                    customWim, progress, percentProgress, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            PeCustomization.Cleanup(customWim);
+        }
+    }
+
+    private static async Task CreateBootDiskCoreAsync(
+        UsbDiskInfo disk,
+        string? optionalImagePath,
+        string? dataLabel,
+        int? requestedBootPartitionMb,
+        string? customWim,
         IProgress<string> progress,
         IProgress<int>? percentProgress,
         CancellationToken cancellationToken)
     {
-        // 1. 按内置 PE 的实际大小估算启动分区；剩余空间足够时默认双分区（隐藏启动分区 + 数据分区）
-        int bootPartitionMb = EstimateBootPartitionMb();
-        bool dualPartition = disk.DiskTotalBytes >
-            (ulong)(bootPartitionMb + DataPartitionReserveMb) * 1024 * 1024;
+        string effectiveDataLabel = NormalizeDataLabel(dataLabel);
+        if (string.Equals(effectiveDataLabel, BootPartitionLabel, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new DeployException($"数据分区卷标不能与启动分区相同（{BootPartitionLabel}），请换一个名称。");
+        }
+
+        // 1. 按实际 PE 体积估算启动分区；用户指定大小时在保证放得下的前提下采用
+        int requiredMb = EstimateBootPartitionMb(customWim);
+        int bootPartitionMb = requiredMb;
+        if (requestedBootPartitionMb is int requestedMb)
+        {
+            if (requestedMb < requiredMb)
+            {
+                progress.Report($"自定义启动分区 {requestedMb} MB 小于 PE 所需空间，已按 {requiredMb} MB 划分。");
+            }
+            else
+            {
+                bootPartitionMb = requestedMb;
+            }
+        }
+
+        ulong bootBytes = (ulong)bootPartitionMb * 1024 * 1024;
+        ulong reserveBytes = (ulong)DataPartitionReserveMb * 1024 * 1024;
+        if (bootBytes + 128UL * 1024 * 1024 >= disk.DiskTotalBytes)
+        {
+            throw new DeployException(
+                $"U 盘容量不足：启动分区 {bootPartitionMb} MB 几乎占满磁盘（总容量 {DeployService.FormatBytes(disk.DiskTotalBytes)}），" +
+                "请把启动分区改小一些。");
+        }
+
+        if (requestedBootPartitionMb is not null && bootBytes + reserveBytes > disk.DiskTotalBytes)
+        {
+            throw new DeployException(
+                $"U 盘容量不足：启动分区 {bootPartitionMb} MB + 数据分区预留 {DataPartitionReserveMb} MB " +
+                $"超过磁盘总容量 {DeployService.FormatBytes(disk.DiskTotalBytes)}，请把启动分区改小一些。");
+        }
+
+        bool dualPartition = disk.DiskTotalBytes > bootBytes + reserveBytes;
 
         progress.Report($"正在对磁盘 {disk.DiskNumber} 重新分区（所有数据将被清除）…");
         percentProgress?.Report(2);
         progress.Report(dualPartition
-            ? $"分区方案：启动分区 {bootPartitionMb} MB（写完后隐藏）+ 数据分区（卷标 {DataPartitionLabel}，含 {ImageFolderName} 目录）。"
+            ? $"分区方案：启动分区 {bootPartitionMb} MB（写完后隐藏）+ 数据分区（卷标 {effectiveDataLabel}，含 {ImageFolderName} 目录）。"
             : $"分区方案：磁盘容量较小，启动分区独占整盘 {DeployService.FormatBytes(disk.DiskTotalBytes)}（不隐藏，可直接放镜像）。");
 
-        await RunDiskpartScriptAsync(disk, bootPartitionMb, dualPartition, cancellationToken).ConfigureAwait(false);
+        await RunDiskpartScriptAsync(disk, bootPartitionMb, dualPartition, effectiveDataLabel, cancellationToken).ConfigureAwait(false);
         percentProgress?.Report(12);
 
         // 2. 等待新卷挂载并按卷标定位盘符
@@ -190,14 +259,14 @@ public static class UsbBootService
         string? dataLetter = null;
         if (dualPartition)
         {
-            dataLetter = await WaitForVolumeAsync(DataPartitionLabel, cancellationToken).ConfigureAwait(false)
-                ?? throw new DeployException("分区完成但未找到数据分区（卷标 FireData），diskpart 输出见日志。");
+            dataLetter = await WaitForVolumeAsync(effectiveDataLabel, cancellationToken).ConfigureAwait(false)
+                ?? throw new DeployException($"分区完成但未找到数据分区（卷标 {effectiveDataLabel}），diskpart 输出见日志。");
             progress.Report($"数据分区就绪：{dataLetter}");
             percentProgress?.Report(17);
         }
 
         // 3. 写入 PE 引导文件（镜像落到数据分区 FWIMG）
-        await WritePeFilesAsync(bootLetter, dataLetter, optionalImagePath, progress, percentProgress, cancellationToken)
+        await WritePeFilesAsync(bootLetter, dataLetter, optionalImagePath, customWim, progress, percentProgress, cancellationToken)
             .ConfigureAwait(false);
 
         // 4. 生成 U 盘独立 BCD
@@ -218,10 +287,34 @@ public static class UsbBootService
     }
 
     /// <summary>
-    /// 判断选中磁盘是否已经是 FireWin 启动盘（可原地升级）。
-    /// 两种情况：双分区布局（数据分区 FireData 可见，启动分区 FireWinPE 被隐藏），
-    /// 或单分区布局（整盘一个 FAT32 分区，根目录已有 \sources\boot.wim）。
+    /// 规范化用户输入的数据分区卷标：去掉卷标非法字符，截断到 11 个字符，空值回落到默认 FireData。
+    /// FAT32 / exFAT / NTFS 卷标都不允许 <c>" * / : &lt; &gt; ? \ |</c>。
     /// </summary>
+    public static string NormalizeDataLabel(string? value)
+    {
+        var builder = new StringBuilder();
+        foreach (char c in (value ?? string.Empty))
+        {
+            if (char.IsControl(c) || "\"*/:<>?\\|".IndexOf(c) >= 0)
+            {
+                continue;
+            }
+
+            builder.Append(c);
+            if (builder.Length >= MaxVolumeLabelLength)
+            {
+                break;
+            }
+        }
+
+        string label = builder.ToString().Trim();
+        return label.Length == 0 ? DefaultDataPartitionLabel : label;
+    }
+
+    /// <summary>判断选中磁盘是否已经是 FireWin 启动盘（可原地升级）。</summary>
+    /// <remarks>
+    /// 两种情况：双分区布局（数据分区可见，启动分区 FireWinPE 被隐藏），
+    /// 或单分区布局（整盘一个 FAT32 分区，根目录已有 \sources\boot.wim）。</remarks>
     public static bool CanUpgradeInPlace(UsbDiskInfo disk)
     {
         foreach (DriveInfo drive in DriveInfo.GetDrives())
@@ -243,11 +336,27 @@ public static class UsbBootService
         return File.Exists(Path.Combine(disk.Drive + @"\", "sources", "boot.wim"));
     }
 
-    /// <summary>卷标是我们自己的（FireWinPE / FireData），才可能是 FireWin 启动盘。</summary>
+    /// <summary>
+    /// 是否是 FireWin 启动盘的分区：卷标为 FireWinPE / FireData，或内容符合
+    /// （数据分区有 \FWIMG 目录、启动分区有 \sources\boot.wim）。
+    /// 数据分区卷标允许用户自定义，因此不能只靠卷标判断。
+    /// </summary>
     private static bool IsOwnFireWinPartition(DriveInfo drive)
     {
-        return string.Equals(drive.VolumeLabel, BootPartitionLabel, StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(drive.VolumeLabel, DataPartitionLabel, StringComparison.OrdinalIgnoreCase);
+        if (string.Equals(drive.VolumeLabel, BootPartitionLabel, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(drive.VolumeLabel, DefaultDataPartitionLabel, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string root = Path.GetPathRoot(drive.Name) ?? drive.Name;
+        if (root.Length < 3)
+        {
+            return false;
+        }
+
+        return Directory.Exists(Path.Combine(root, ImageFolderName)) ||
+               File.Exists(Path.Combine(root, "sources", "boot.wim"));
     }
 
     /// <summary>
@@ -259,18 +368,40 @@ public static class UsbBootService
         string? optionalImagePath,
         IProgress<string> progress,
         IProgress<int>? percentProgress,
+        CancellationToken cancellationToken,
+        PeBuildOptions? peOptions = null)
+    {
+        percentProgress?.Report(2);
+        string? customWim = PeCustomization.BuildWim(peOptions, progress, cancellationToken);
+        try
+        {
+            await UpgradeBootDiskCoreAsync(disk, optionalImagePath, customWim, progress, percentProgress, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            PeCustomization.Cleanup(customWim);
+        }
+    }
+
+    private static async Task UpgradeBootDiskCoreAsync(
+        UsbDiskInfo disk,
+        string? optionalImagePath,
+        string? customWim,
+        IProgress<string> progress,
+        IProgress<int>? percentProgress,
         CancellationToken cancellationToken)
     {
         string pe = BundledPayload.PeDirectory;
-        string bootWim = Path.Combine(pe, "boot.wim");
+        string bootWim = customWim ?? Path.Combine(pe, "boot.wim");
         if (!File.Exists(bootWim) || !File.Exists(Path.Combine(pe, "boot.sdi")))
         {
             throw new DeployException("内置 PE 资源不完整（缺 boot.wim / boot.sdi），无法升级启动盘。");
         }
 
         // 1. 定位数据分区（可见）与启动分区（双分区布局下没有盘符，需要临时分配）
-        string? dataLetter = FindOwnVolumeLetter(DataPartitionLabel, disk.DiskNumber);
-        string? bootLetter = FindOwnVolumeLetter(BootPartitionLabel, disk.DiskNumber);
+        string? dataLetter = FindDataVolumeLetter(disk.DiskNumber);
+        string? bootLetter = FindBootVolumeLetter(disk.DiskNumber);
         bool assignedBootLetter = false;
 
         progress.Report("正在定位 U 盘上的 FireWin 分区…");
@@ -333,7 +464,7 @@ public static class UsbBootService
             }
 
             // 3. 覆盖 PE 文件（boot.wim / boot.sdi / bootmgr / bootmgfw / 字体），并刷新 FWIMG 目录
-            await WritePeFilesAsync(bootLetter, dataLetter, optionalImagePath, progress, percentProgress, cancellationToken)
+            await WritePeFilesAsync(bootLetter, dataLetter, optionalImagePath, customWim, progress, percentProgress, cancellationToken)
                 .ConfigureAwait(false);
 
             // 4. 重建独立 BCD（与盘符无关，重写一遍最稳妥）
@@ -361,6 +492,65 @@ public static class UsbBootService
 
         progress.Report("✓ PE 启动盘升级完成（数据分区未改动）。");
         percentProgress?.Report(100);
+    }
+
+    /// <summary>
+    /// 在指定物理磁盘上找可见的数据分区盘符。
+    /// 卷标可被用户自定义，因此先按默认卷标匹配，再按 \FWIMG 目录识别。
+    /// </summary>
+    private static string? FindDataVolumeLetter(int diskNumber)
+    {
+        string? byLabel = FindOwnVolumeLetter(DefaultDataPartitionLabel, diskNumber);
+        if (byLabel is not null)
+        {
+            return byLabel;
+        }
+
+        foreach (DriveInfo drive in DriveInfo.GetDrives())
+        {
+            if (!drive.IsReady)
+            {
+                continue;
+            }
+
+            string root = Path.GetPathRoot(drive.Name) ?? drive.Name;
+            if (root.Length >= 3 &&
+                TryGetDiskNumber(root) == diskNumber &&
+                Directory.Exists(Path.Combine(root, ImageFolderName)))
+            {
+                return root[..2].ToUpperInvariant();
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>在指定物理磁盘上找启动分区盘符（卷标 FireWinPE，或根目录有 \sources\boot.wim）。</summary>
+    private static string? FindBootVolumeLetter(int diskNumber)
+    {
+        string? byLabel = FindOwnVolumeLetter(BootPartitionLabel, diskNumber);
+        if (byLabel is not null)
+        {
+            return byLabel;
+        }
+
+        foreach (DriveInfo drive in DriveInfo.GetDrives())
+        {
+            if (!drive.IsReady)
+            {
+                continue;
+            }
+
+            string root = Path.GetPathRoot(drive.Name) ?? drive.Name;
+            if (root.Length >= 3 &&
+                TryGetDiskNumber(root) == diskNumber &&
+                File.Exists(Path.Combine(root, "sources", "boot.wim")))
+            {
+                return root[..2].ToUpperInvariant();
+            }
+        }
+
+        return null;
     }
 
     /// <summary>在指定物理磁盘上按卷标找可见分区盘符（找不到或不在该盘返回 null）。</summary>
@@ -404,16 +594,18 @@ public static class UsbBootService
         return null;
     }
 
-    /// <summary>按内置 PE 体积估算启动分区大小（boot.wim + boot.sdi + 引导文件 + FAT32 开销）。</summary>
-    private static int EstimateBootPartitionMb()
+    /// <summary>按实际 PE 体积估算启动分区大小（boot.wim + boot.sdi + 引导文件 + FAT32 开销）。</summary>
+    /// <param name="bootWimPath">自定义 PE 的 boot.wim；为空时使用内置 PE。</param>
+    private static int EstimateBootPartitionMb(string? bootWimPath = null)
     {
         long bytes = 0;
         string pe = BundledPayload.PeDirectory;
-        foreach (string name in new[] { "boot.wim", "boot.sdi" })
+        string[] files = { bootWimPath ?? Path.Combine(pe, "boot.wim"), Path.Combine(pe, "boot.sdi") };
+        foreach (string file in files)
         {
             try
             {
-                var info = new FileInfo(Path.Combine(pe, name));
+                var info = new FileInfo(file);
                 bytes += info.Exists ? info.Length : 0;
             }
             catch
@@ -430,7 +622,8 @@ public static class UsbBootService
 
     /// <summary>生成 diskpart 脚本并执行：MBR + FAT32 启动分区 +（可选）exFAT 数据分区。</summary>
     private static async Task RunDiskpartScriptAsync(
-        UsbDiskInfo disk, int bootPartitionMb, bool dualPartition, CancellationToken cancellationToken)
+        UsbDiskInfo disk, int bootPartitionMb, bool dualPartition, string dataLabel,
+        CancellationToken cancellationToken)
     {
         string bootLetter = PickFreeDriveLetter();
         string dataLetter = PickFreeDriveLetter(new[] { bootLetter });
@@ -459,7 +652,7 @@ public static class UsbBootService
         if (dualPartition)
         {
             lines.Add("create partition primary");
-            lines.Add($"format fs=exfat quick label={DataPartitionLabel}");
+            lines.Add($"format fs=exfat quick label=\"{dataLabel}\"");
             lines.Add($"assign letter={dataLetter}");
         }
 
@@ -582,12 +775,13 @@ public static class UsbBootService
     }
 
     /// <summary>复制 PE 引导文件到 U 盘（官方 WinPE 介质布局），并在数据分区准备 FWIMG 镜像目录。</summary>
+    /// <param name="customBootWimPath">定制版 boot.wim 路径；为空时使用内置 PE。</param>
     private static async Task WritePeFilesAsync(
-        string bootLetter, string? dataLetter, string? optionalImagePath,
+        string bootLetter, string? dataLetter, string? optionalImagePath, string? customBootWimPath,
         IProgress<string> progress, IProgress<int>? percentProgress, CancellationToken cancellationToken)
     {
         string pe = BundledPayload.PeDirectory;
-        string bootWim = Path.Combine(pe, "boot.wim");
+        string bootWim = customBootWimPath ?? Path.Combine(pe, "boot.wim");
         string bootSdi = Path.Combine(pe, "boot.sdi");
         if (!File.Exists(bootWim) || !File.Exists(bootSdi))
         {
